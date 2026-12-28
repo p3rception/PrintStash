@@ -13,6 +13,7 @@ start, stop or reconfigure a print.
 from __future__ import annotations
 
 import asyncio
+import math
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -45,6 +46,9 @@ _PAUSED = frozenset({"pause", "paused"})
 _HOLD = frozenset({"canceling", "error", "busy", "calibrate_doing", "downloading"})
 # Progress at or above this counts as finished when `completed` was missed.
 _DONE_PROGRESS = 0.99
+# g/cm3 as in the slicer's profiles, for the grams of a stopped print.
+_DENSITY = {"PLA": 1.24, "PETG": 1.27, "ABS": 1.04, "ASA": 1.07, "TPU": 1.21}
+_FILAMENT_MM2 = math.pi * (1.75 / 2) ** 2
 
 HttpClientFactory = Callable[..., httpx.AsyncClient]
 
@@ -83,6 +87,7 @@ class _ActiveJob:
     duration_s: float | None = None
     weight_g: float | None = None
     length_mm: float | None = None
+    material: str = "PLA"
     layer: int | None = None
     total_layers: int | None = None
     cancel_seen: bool = False
@@ -95,6 +100,8 @@ class FlashforgeJobTracker:
     def __init__(self) -> None:
         self.job: _ActiveJob | None = None
         self.last_state = "standby"
+        self._ended: str | None = None
+        self._repeats = 0
 
     def observe(self, detail: Mapping[str, Any]) -> dict[str, Any]:
         raw = str(detail.get("status") or "").strip().lower()
@@ -105,6 +112,11 @@ class FlashforgeJobTracker:
             # Only `printing` opens a job: the warm-up of the next print still
             # reports the previous file's name, which logged ghost failed jobs.
             opens = raw == "printing" and (job is None or job.filename != filename)
+            if opens and filename == self._ended:
+                # The first `printing` poll of the next print can still carry the
+                # finished print's name; a real reprint keeps reporting it.
+                self._repeats += 1
+                opens = self._repeats > 1
             if filename and opens:
                 job = self.job = _ActiveJob(filename)
             if job is not None:
@@ -144,8 +156,11 @@ class FlashforgeJobTracker:
                 job.layer and job.total_layers and job.layer >= job.total_layers
             ):
                 state = "complete"
+            elif job.length_mm:
+                # Stopped without a word; it did extrude, so log it with its grams.
+                state = "cancelled"
             else:
-                # Unknown ending: let the hub record the job as disappeared.
+                # Nothing was extruded: let the hub record the job as disappeared.
                 state = "standby"
             return self._finish(state, detail)
 
@@ -165,6 +180,7 @@ class FlashforgeJobTracker:
             value = _number(detail.get(key))
             if value:
                 setattr(job, attr, value)
+        job.material = str(detail.get("rightFilamentType") or job.material).upper()
         layer = _number(detail.get("printLayer"))
         total = _number(detail.get("targetPrintLayer"))
         if layer:
@@ -172,9 +188,27 @@ class FlashforgeJobTracker:
         if total:
             job.total_layers = int(total)
 
+    @staticmethod
+    def _grams(job: _ActiveJob, *, done: bool) -> float:
+        """The slicer's total for a finished print, else what was extruded.
+
+        The printer's weight is the total from the start, but its length grows
+        with the print; progress counts file bytes and can be far off.
+        """
+        total = job.weight_g or 0.0
+        if done:
+            return total
+        if job.length_mm:
+            density = _DENSITY.get(job.material, _DENSITY["PLA"])
+            grams = job.length_mm * _FILAMENT_MM2 * density / 1000
+            return min(grams, total) if total else grams
+        return total * job.progress
+
     def _finish(self, state: str, detail: Mapping[str, Any]) -> dict[str, Any]:
         job = self.job
         status = self._report(state, detail, message=job.error if job else None)
+        self._ended = job.filename if job else None
+        self._repeats = 0
         self.job = None
         self.last_state = "standby"
         return status
@@ -189,8 +223,6 @@ class FlashforgeJobTracker:
         if job is not None:
             done = state == "complete"
             progress = 1.0 if done else job.progress
-            # Slicer estimates for the whole job, scaled to what was printed.
-            share = 1.0 if done else job.progress
             print_stats.update(
                 {
                     "filename": job.filename,
@@ -201,10 +233,9 @@ class FlashforgeJobTracker:
                 }
             )
             if state in {"complete", "cancelled", "error"}:
-                if job.length_mm:
-                    print_stats["filament_used"] = job.length_mm * share
-                if job.weight_g:
-                    print_stats["filament_used_g"] = round(job.weight_g * share, 2)
+                # Always sent, also as 0: a missing key keeps the previous print's value.
+                print_stats["filament_used"] = job.length_mm or 0.0
+                print_stats["filament_used_g"] = round(self._grams(job, done=done), 2)
         status: dict[str, Any] = {
             "print_stats": print_stats,
             "virtual_sdcard": {"progress": progress},

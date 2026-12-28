@@ -71,6 +71,45 @@ def test_cancel_through_canceling_then_ready() -> None:
     assert stats[2]["filament_used_g"] == 5.0
 
 
+def test_stopped_print_reports_the_length_really_extruded() -> None:
+    # Job 205: 48.4 % of the file, but 19.1 m of filament; it was logged as 38.9 g.
+    stats = run(
+        detail(
+            "printing",
+            printProgress=0.484,
+            estimatedRightWeight=80.4,
+            estimatedRightLen=19092.0,
+            rightFilamentType="PLA",
+        ),
+        detail("ready", printFileName=""),
+    )
+    assert stats[1]["state"] == "cancelled"
+    assert stats[1]["filament_used"] == 19092.0
+    assert stats[1]["filament_used_g"] == 56.94
+
+
+def test_unmeasured_cancel_does_not_keep_the_previous_grams() -> None:
+    stats = run(
+        detail("printing", printProgress=1, estimatedRightWeight=12.11),
+        detail("completed", printProgress=1),
+        detail("printing", printFileName="next.gcode.3mf"),
+        detail("canceling", printFileName="next.gcode.3mf"),
+        detail("ready", printFileName=""),
+    )
+    assert stats[4]["state"] == "cancelled"
+    assert (stats[4]["filament_used"], stats[4]["filament_used_g"]) == (0.0, 0.0)
+
+
+def test_one_poll_with_the_finished_name_opens_no_job() -> None:
+    done = [detail("printing", printProgress=1), detail("completed", printProgress=1)]
+    nxt = "Gum_Bottle_AD5X_PLA_2h15m.gcode.3mf"
+    ghost = run(*done, detail("printing"), detail("printing", printFileName=nxt))
+    assert "filename" not in ghost[2]
+    assert ghost[3]["filename"] == nxt
+    reprint = run(*done, detail("printing"), detail("printing", printProgress=0.01))
+    assert reprint[3]["filename"] == FILE
+
+
 def test_canceling_during_pause_does_not_end_the_print() -> None:
     stats = run(
         detail("printing", printProgress=0.4),
