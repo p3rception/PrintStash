@@ -234,6 +234,8 @@ class PrinterTool(SQLModel, table=True):
 
 class PrinterMaterialSlot(SQLModel, table=True):
     __tablename__ = "printer_material_slots"
+    # Rewritten on every printer poll, which filled the audit log.
+    __audit_exclude__: ClassVar[bool] = True
     __table_args__ = (
         UniqueConstraint(
             "printer_id",
